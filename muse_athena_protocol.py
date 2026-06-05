@@ -94,11 +94,11 @@ HEADER_SIZE = 14  # First 14 bytes of each BLE notification
 def encode_cmd(cmd: str) -> bytes:
     """Encode a command string as a length-prefixed packet.
 
-    Format: [length+1] [cmd bytes] [newline]
+    Format: [len(cmd)+1] [cmd bytes] [newline]
     e.g. "v6" → bytes [0x03, 0x76, 0x36, 0x0a]
     """
     encoded = cmd.encode("utf-8") + b"\n"
-    return bytes([len(encoded) + 1]) + encoded
+    return bytes([len(encoded)]) + encoded
 
 
 # Pre-encoded commands
@@ -129,22 +129,22 @@ def get_init_sequence(preset: str = "p1034") -> List[Tuple[str, bytes, float]]:
     """
     return [
         # Phase 1: Handshake
-        ("request firmware version", COMMANDS["v6"], 0.05),
-        ("request device status", COMMANDS["s"], 0.05),
-        ("halt any existing stream", COMMANDS["h"], 0.05),
+        ("request firmware version", COMMANDS["v6"], 0.1),
+        ("request device status", COMMANDS["s"], 0.1),
+        ("halt any existing stream", COMMANDS["h"], 0.1),
         # Phase 2: Initial preset
-        ("set initial preset p21", COMMANDS["p21"], 0.05),
-        ("request status after preset", COMMANDS["s"], 0.05),
+        ("set initial preset p21", COMMANDS["p21"], 0.1),
+        ("request status after preset", COMMANDS["s"], 0.1),
         # Phase 3: First start (primes the device)
-        ("first dc001 (prime)", COMMANDS["dc001"], 0.05),
-        ("L1 after first dc001", COMMANDS["L1"], 0.05),
+        ("first dc001 (prime)", COMMANDS["dc001"], 0.1),
+        ("L1 after first dc001", COMMANDS["L1"], 0.5),
         # Phase 4: Switch to target preset
-        ("halt before preset switch", COMMANDS["h"], 0.05),
-        ("set target preset", COMMANDS[preset], 0.05),
-        ("request status after target preset", COMMANDS["s"], 0.05),
+        ("halt before preset switch", COMMANDS["h"], 0.1),
+        ("set target preset", COMMANDS[preset], 0.1),
+        ("request status after target preset", COMMANDS["s"], 0.1),
         # Phase 5: Actually start streaming
-        ("second dc001 (start)", COMMANDS["dc001"], 0.05),
-        ("L1 after second dc001", COMMANDS["L1"], 0.05),
+        ("second dc001 (start)", COMMANDS["dc001"], 0.1),
+        ("L1 after second dc001", COMMANDS["L1"], 0.5),
     ]
 
 

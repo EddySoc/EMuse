@@ -20,7 +20,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 # Add parent directory to path
 import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Fix Windows Qt/Bleak conflict
 try:
@@ -130,7 +130,7 @@ class RealTimePlot(pg.GraphicsLayoutWidget):
             try:
                 devices = asyncio.run(find_muse_devices(timeout=5.0))
                 if devices:
-                    self.device_address = devices[0].address
+                    self.device_address = devices[0]  # full MuseDevice
                     self.device_name = devices[0].name
                     print(f"Found device: {devices[0].name}")
                     # Queue status update for main thread
@@ -167,7 +167,7 @@ class RealTimePlot(pg.GraphicsLayoutWidget):
             client.on_eeg(process_eeg)
             
             # Connect and stream
-            print(f"Starting stream from {self.device_address}...")
+            print(f"Starting stream from {getattr(self.device_address, 'name', self.device_address)}...")
             success = await client.connect_and_stream(
                 self.device_address,
                 duration_seconds=0,  # Continuous streaming

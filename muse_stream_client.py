@@ -13,17 +13,20 @@ from bleak import BleakClient, BleakScanner
 import datetime
 from typing import Optional, Callable, Dict, Any
 import os
+import numpy as np
 
 from muse_raw_stream import MuseRawStream
 from muse_realtime_decoder import MuseRealtimeDecoder, DecodedData
+from muse_ppg_heart_rate import PPGHeartRateExtractor
 import muse_athena_protocol as proto
+import muse2_protocol as proto2
 
-# BLE UUIDs (from protocol module)
+# Athena (Muse S) BLE UUIDs
 MUSE_SERVICE_UUID = proto.MUSE_SERVICE_UUID
 CONTROL_CHAR_UUID = proto.CONTROL_UUID
-SENSOR_CHAR_UUID = proto.SENSOR_UUID
+SENSOR_CHAR_UUID  = proto.SENSOR_UUID
 
-# Commands (from protocol module)
+# Athena commands
 COMMANDS = proto.COMMANDS
 
 class MuseStreamClient:
@@ -76,6 +79,16 @@ class MuseStreamClient:
         
         # Device info
         self.device_info = {}
+        self.device_type: Optional[str] = None  # 'athena' or 'muse2'
+
+        # Muse 2 PPG heart rate state
+        self._muse2_ppg_buffer: list = []
+        self._ppg_extractor = PPGHeartRateExtractor(
+            sample_rate=proto2.PPG_SAMPLE_RATE,
+            inverted=proto2.PPG_INVERTED,
+        )
+        self._muse2_last_hr_packet = 0  # packet count when HR was last computed
+        self._ppg_hr_channel: Optional[str] = None  # first PPG channel to send data
         
         # User callbacks
         self.user_callbacks = {
@@ -186,95 +199,144 @@ class MuseStreamClient:
     def handle_control_notification(self, sender: int, data: bytearray):
         """Handle control responses"""
         try:
-            # Try to decode as string/JSON
-            text = data.decode('utf-8', errors='ignore')
+            text = data.decode('utf-8', errors='ignore').strip()
+            if self.verbose:
+                self.log(f"Control response: {text!r}")
             if '{' in text and '}' in text:
                 # Extract JSON portion
                 start = text.index('{')
                 end = text.rindex('}') + 1
                 json_str = text[start:end]
-                
+
                 import json
                 info = json.loads(json_str)
                 self.device_info.update(info)
-                
+
                 if self.verbose:
                     if 'fw' in info:
                         self.log(f"Firmware: {info['fw']}")
                     if 'bp' in info:
                         self.log(f"Battery: {info['bp']}%")
-        except:
-            pass
+        except Exception as e:
+            if self.verbose:
+                self.log(f"Control notification error: {e} raw={data.hex()}")
+
+    def _update_muse2_battery(self, data: bytes) -> None:
+        """Update Muse 2 battery state from raw characteristic bytes."""
+        try:
+            if not data:
+                return
+            # Muse 2 battery payloads often contain one or more status/flag bytes.
+            # Prefer a real percentage byte and ignore zero-valued padding/flags.
+            bp = None
+            for value in data:
+                if 1 <= int(value) <= 100:
+                    bp = int(value)
+            if bp is None:
+                return
+            self.device_info['bp'] = bp
+            if self.verbose:
+                self.log(f"Battery: {bp}%")
+        except Exception as e:
+            if self.verbose:
+                self.log(f"Battery notification error: {e} raw={data.hex()}")
+
+    def _handle_muse2_battery_notification(self, sender: int, data: bytearray):
+        """Handle Muse 2 battery notifications."""
+        self._update_muse2_battery(bytes(data))
     
-    async def connect_and_stream(self, 
-                                 address: str,
+    async def connect_and_stream(self,
+                                 address,
                                  duration_seconds: int = 30,
                                  preset: str = 'p1034') -> bool:
         """
-        Connect and stream data
-        
+        Connect and stream data. Auto-detects Muse 2 vs Muse S (Athena).
+
         Args:
-            address: Device MAC address
-            duration_seconds: Streaming duration (0 for continuous)
-            preset: Sensor preset ('p21' for basic, 'p1034' for full)
-            
+            address: Device MAC address string, or a MuseDevice/BLEDevice object.
+            duration_seconds: Streaming duration in seconds (0 = run until Ctrl+C).
+            preset: Sensor preset.
+                    Athena: 'p21' (basic), 'p1034'/'p1035' (full).
+                    Muse 2: 'p20' (EEG only), 'p21' (EEG+ACC), 'p23' (all sensors).
+
         Returns:
-            Success status
+            True on success.
         """
+        # Resolve BLE target — handle MuseDevice, raw BLEDevice, or plain address string.
+        # Never pass a MuseDevice to BleakClient; it needs a BLEDevice object or address string.
+        ble_device_obj = getattr(address, 'ble_device', None)
+        addr_str       = getattr(address, 'address', None) or str(address)
+
+        if ble_device_obj is not None:
+            ble_target = ble_device_obj   # best: direct BLEDevice, no re-scan on Windows
+        elif isinstance(address, str):
+            ble_target = address           # plain MAC address string
+        else:
+            ble_target = addr_str          # fallback to address string
+
+        address_str = addr_str
+
         try:
-            self.log(f"Connecting to {address}...")
-            
-            async with BleakClient(address) as client:
+            self.log(f"Connecting to {address_str}...")
+
+            async with BleakClient(ble_target) as client:
                 self.client = client
                 self.log("Connected!")
-                
-                # Enable control notifications
-                await client.start_notify(CONTROL_CHAR_UUID, self.handle_control_notification)
 
-                # Execute the correct Athena init sequence
-                # p21 -> dc001+L1 -> halt -> target_preset -> dc001+L1
-                init_seq = proto.get_init_sequence(preset)
-                for description, cmd, delay in init_seq:
-                    self.log(f"Init: {description}")
-                    await client.write_gatt_char(CONTROL_CHAR_UUID, cmd, response=False)
-                    await asyncio.sleep(delay)
+                # --- Auto-detect device type from available characteristics ---
+                available = {str(c.uuid)
+                             for s in client.services
+                             for c in s.characteristics}
 
-                    # Enable sensor notifications after initial preset is set
-                    if description == "request status after preset":
-                        try:
-                            await client.start_notify(SENSOR_CHAR_UUID, self.handle_sensor_notification)
-                            self.log("Sensor notifications enabled")
-                        except Exception:
-                            self.log("Failed to enable sensor notifications")
-                            return False
+                if SENSOR_CHAR_UUID in available:
+                    self.device_type = 'athena'
+                    self.log("Device: Muse S (Athena)")
+                    ok = await self._init_athena(client, preset)
+                elif proto2.EEG_UUIDS["TP9"] in available:
+                    self.device_type = 'muse2'
+                    self.log("Device: Muse 2")
+                    ok = await self._init_muse2(client, available, preset)
+                else:
+                    self.log("Unknown device. Available characteristics:")
+                    for u in sorted(available):
+                        self.log(f"  {u}")
+                    return False
 
-                # Re-register user callbacks with decoder
-                if self.decoder:
+                if not ok:
+                    return False
+
+                # Re-register user callbacks with decoder (Athena only)
+                if self.device_type == 'athena' and self.decoder:
                     for callback_type in ['eeg', 'ppg', 'heart_rate', 'imu']:
                         if self.user_callbacks.get(callback_type):
                             self.decoder.callbacks[callback_type] = []
-
                     if self.user_callbacks['eeg']:
                         self.decoder.register_callback('eeg',
-                            lambda data: self.user_callbacks['eeg']({'channels': data.eeg, 'timestamp': data.timestamp}))
+                            lambda data: self.user_callbacks['eeg'](
+                                {'channels': data.eeg, 'timestamp': data.timestamp}))
                     if self.user_callbacks['ppg']:
                         self.decoder.register_callback('ppg',
-                            lambda data: self.user_callbacks['ppg']({'channels': data.ppg if data.ppg else {}, 'timestamp': data.timestamp}))
+                            lambda data: self.user_callbacks['ppg'](
+                                {'channels': data.ppg if data.ppg else {}, 'timestamp': data.timestamp}))
                     if self.user_callbacks['heart_rate']:
                         self.decoder.register_callback('heart_rate',
-                            lambda data: self.user_callbacks['heart_rate'](data.heart_rate) if data.heart_rate else None)
+                            lambda data: self.user_callbacks['heart_rate'](data.heart_rate)
+                            if data.heart_rate else None)
                     if self.user_callbacks['imu']:
                         self.decoder.register_callback('imu',
-                            lambda data: self.user_callbacks['imu']({'accel': data.imu.get('accel'), 'gyro': data.imu.get('gyro')}))
+                            lambda data: self.user_callbacks['imu'](
+                                {'accel': data.imu.get('accel'), 'gyro': data.imu.get('gyro')}))
 
-                # Wait for streaming to start
-                await asyncio.sleep(2)
-                
+                # Wait for first data packet — poll every 50 ms, max 5 s
+                for _ in range(100):
+                    if self.is_streaming:
+                        break
+                    await asyncio.sleep(0.05)
                 if not self.is_streaming:
-                    self.log("Streaming failed to start")
+                    self.log("Streaming failed to start — no data received")
                     return False
-                
-                # Stream for specified duration
+
+                # Stream for the requested duration
                 if duration_seconds > 0:
                     self.log(f"Streaming for {duration_seconds} seconds...")
                     await asyncio.sleep(duration_seconds)
@@ -282,26 +344,202 @@ class MuseStreamClient:
                     self.log("Streaming continuously (Ctrl+C to stop)...")
                     while True:
                         await asyncio.sleep(1)
-                
-                # Stop streaming
+
+                # Stop
                 self.log("Stopping stream...")
-                await client.write_gatt_char(CONTROL_CHAR_UUID, COMMANDS['h'], response=False)
-                
+                await client.write_gatt_char(
+                    CONTROL_CHAR_UUID, COMMANDS['h'], response=False)
                 return True
-                
+
         except Exception as e:
             self.log(f"Error: {e}")
             return False
-        
+
         finally:
-            # Clean up
             if self.raw_stream:
                 self.raw_stream.close()
                 if self.verbose:
                     info = self.raw_stream.get_file_info()
-                    self.log(f"Saved {info['packet_count']} packets ({info['file_size_mb']:.1f} MB)")
-            
+                    self.log(f"Saved {info['packet_count']} packets "
+                             f"({info['file_size_mb']:.1f} MB)")
             self.client = None
+
+    # ------------------------------------------------------------------
+    # Athena (Muse S) init
+    # ------------------------------------------------------------------
+    async def _init_athena(self, client, preset: str) -> bool:
+        """Subscribe to the multiplexed sensor characteristic and run init."""
+        await client.start_notify(CONTROL_CHAR_UUID, self.handle_control_notification)
+        try:
+            await client.start_notify(SENSOR_CHAR_UUID, self.handle_sensor_notification)
+            self.log("Sensor notifications enabled")
+        except Exception as e:
+            self.log(f"Failed to enable sensor notifications: {e}")
+            return False
+
+        for description, cmd, delay in proto.get_init_sequence(preset):
+            self.log(f"Init: {description}")
+            await client.write_gatt_char(CONTROL_CHAR_UUID, cmd, response=False)
+            await asyncio.sleep(delay)
+        return True
+
+    # ------------------------------------------------------------------
+    # Muse 2 init
+    # ------------------------------------------------------------------
+    async def _init_muse2(self, client, available: set, preset: str) -> bool:
+        """Subscribe to per-channel EEG/PPG/IMU characteristics and start stream."""
+        await client.start_notify(CONTROL_CHAR_UUID, self.handle_control_notification)
+
+        # EEG channels
+        subscribed_eeg = []
+        for ch_name, uuid in proto2.EEG_UUIDS.items():
+            if uuid in available:
+                await client.start_notify(uuid, self._make_muse2_eeg_handler(ch_name))
+                subscribed_eeg.append(ch_name)
+        if not subscribed_eeg:
+            self.log("No Muse 2 EEG characteristics found")
+            return False
+        self.log(f"EEG channels: {', '.join(subscribed_eeg)}")
+
+        # PPG channels (optional)
+        subscribed_ppg = []
+        for ch_name, uuid in proto2.PPG_UUIDS.items():
+            if uuid in available:
+                await client.start_notify(uuid, self._make_muse2_ppg_handler(ch_name))
+                subscribed_ppg.append(ch_name)
+        if subscribed_ppg:
+            self.log(f"PPG channels: {', '.join(subscribed_ppg)}")
+        else:
+            self.log("WARNING: No PPG characteristics found — PPG data will not stream")
+            self.log(f"  Expected UUIDs: {list(proto2.PPG_UUIDS.values())}")
+            self.log(f"  Available UUIDs (subset): {[u for u in sorted(available) if '273e' in u]}")
+
+        # Battery level (optional)
+        if proto2.BATTERY_UUID in available:
+            try:
+                battery_data = await client.read_gatt_char(proto2.BATTERY_UUID)
+                self._update_muse2_battery(bytes(battery_data))
+            except Exception:
+                pass
+            await client.start_notify(proto2.BATTERY_UUID, self._handle_muse2_battery_notification)
+
+        # Accelerometer (optional)
+        if proto2.ACC_UUID in available:
+            await client.start_notify(proto2.ACC_UUID, self._muse2_acc_handler)
+
+        # Gyroscope (optional)
+        if proto2.GYRO_UUID in available:
+            await client.start_notify(proto2.GYRO_UUID, self._muse2_gyro_handler)
+
+        # Choose a compatible preset: Muse 2 uses p20-p23; map Athena presets
+        muse2_preset = preset
+        if preset in ('p1034', 'p1035'):
+            muse2_preset = 'p21'   # p21 = EEG + ACC + GYRO (p23 disables IMU!)
+
+        for description, cmd, delay in proto2.get_init_sequence(muse2_preset):
+            self.log(f"Init: {description}")
+            try:
+                await client.write_gatt_char(CONTROL_CHAR_UUID, cmd, response=True)
+            except Exception:
+                # Fall back to Write Without Response if Write With Response fails
+                await client.write_gatt_char(CONTROL_CHAR_UUID, cmd, response=False)
+            await asyncio.sleep(delay)
+
+        # Request firmware version so we can see it in the log
+        try:
+            await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["v1"], response=True)
+        except Exception:
+            await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["v1"], response=False)
+        await asyncio.sleep(0.3)
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Muse 2 notification handlers
+    # ------------------------------------------------------------------
+    def _make_muse2_eeg_handler(self, channel_name: str):
+        """Return a BLE notification handler for one EEG channel."""
+        def handler(sender, data: bytearray):
+            self.packet_count += 1
+            ts = datetime.datetime.now()
+
+            if not self.is_streaming:
+                self.is_streaming = True
+                self.session_start = ts
+                self.log("Streaming started!")
+                if self.save_raw:
+                    filename = (f"{self.data_dir}/muse_"
+                                f"{ts.strftime('%Y%m%d_%H%M%S')}.bin")
+                    self.raw_stream = MuseRawStream(filename)
+                    self.raw_stream.open_write()
+                    self.log(f"Saving to: {filename}")
+
+            if self.save_raw and self.raw_stream:
+                self.raw_stream.write_packet(bytes(data), ts)
+
+            _, samples = proto2.decode_eeg_packet(bytes(data))
+
+            if self.user_callbacks['eeg']:
+                self.user_callbacks['eeg'](
+                    {'channels': {channel_name: samples}, 'timestamp': ts})
+
+            if self.user_callbacks['packet']:
+                self.user_callbacks['packet'](bytes(data))
+
+            if self.packet_count % 500 == 0:
+                self.log(f"Packets: {self.packet_count}")
+        return handler
+
+    def _make_muse2_ppg_handler(self, channel_name: str):
+        """Return a BLE notification handler for one PPG channel.
+        Auto-detects the first channel that sends data and uses it for HR."""
+        def handler(sender, data: bytearray):
+            ts = datetime.datetime.now()
+            try:
+                _, samples = proto2.decode_ppg_packet(bytes(data))
+            except Exception as exc:
+                self.log(f"PPG decode error on {channel_name}: {exc}")
+                return
+
+            if self.user_callbacks['ppg']:
+                self.user_callbacks['ppg'](
+                    {'channels': {channel_name: samples}, 'timestamp': ts})
+
+            # Use the first channel that sends data for heart rate accumulation
+            if self._ppg_hr_channel is None:
+                self._ppg_hr_channel = channel_name
+                self.log(f"PPG active channel: {channel_name} (auto-detected)")
+
+            if channel_name == self._ppg_hr_channel:
+                self._muse2_ppg_buffer.extend(samples)
+                # Keep a rolling 30-second window (30 * 64 = 1920 samples)
+                if len(self._muse2_ppg_buffer) > 1920:
+                    self._muse2_ppg_buffer = self._muse2_ppg_buffer[-1920:]
+
+                # Compute heart rate every ~10 seconds of new data
+                # 10s * 64Hz / 6 samples_per_packet ≈ every 107 packets
+                pkts_since_last = (self.packet_count - self._muse2_last_hr_packet)
+                if (len(self._muse2_ppg_buffer) >= proto2.PPG_SAMPLE_RATE * 5
+                        and pkts_since_last >= 107):
+                    self._muse2_last_hr_packet = self.packet_count
+                    signal = np.array(self._muse2_ppg_buffer, dtype=float)
+                    result = self._ppg_extractor.extract_heart_rate(
+                        signal, sample_rate=proto2.PPG_SAMPLE_RATE)
+                    if result.heart_rate_bpm > 0 and self.user_callbacks['heart_rate']:
+                        self.user_callbacks['heart_rate'](result.heart_rate_bpm)
+        return handler
+
+    def _muse2_acc_handler(self, sender, data: bytearray):
+        ts = datetime.datetime.now()
+        _, vectors = proto2.decode_imu_packet(bytes(data), proto2.ACC_SCALE)
+        if self.user_callbacks['imu']:
+            self.user_callbacks['imu']({'accel': vectors, 'gyro': None, 'timestamp': ts})
+
+    def _muse2_gyro_handler(self, sender, data: bytearray):
+        ts = datetime.datetime.now()
+        _, vectors = proto2.decode_imu_packet(bytes(data), proto2.GYRO_SCALE)
+        if self.user_callbacks['imu']:
+            self.user_callbacks['imu']({'accel': None, 'gyro': vectors, 'timestamp': ts})
     
     def get_summary(self) -> Dict[str, Any]:
         """Get session summary"""

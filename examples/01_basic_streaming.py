@@ -6,7 +6,7 @@ This example shows how to connect to a Muse S and stream basic EEG data.
 import asyncio
 import sys
 import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from muse_stream_client import MuseStreamClient
 from muse_discovery import find_muse_devices
@@ -44,9 +44,9 @@ async def main():
     print("This will stream for 30 seconds...")
     
     success = await client.connect_and_stream(
-        device.address,
+        device,          # full MuseDevice — auto-detects Muse 2 vs Muse S
         duration_seconds=30,
-        preset='p1035'  # Full sensor mode
+        preset='p1035'
     )
     
     if success:

@@ -20,7 +20,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 # Add parent directory to path
 import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Fix Windows Qt/Bleak conflict
 try:
@@ -161,7 +161,7 @@ class FrequencyDisplay(pg.GraphicsLayoutWidget):
                 devices = asyncio.run(find_muse_devices(timeout=5.0))
                 
                 if devices:
-                    self.device_address = devices[0].address
+                    self.device_address = devices[0]  # full MuseDevice
                     device_name = devices[0].name
                     print(f"Found: {device_name}")
                     

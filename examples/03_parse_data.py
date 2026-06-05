@@ -6,7 +6,7 @@ This example shows how to parse and extract sensor data from a recorded binary s
 import sys
 import os
 import glob
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from muse_raw_stream import MuseRawStream
 from muse_realtime_decoder import MuseRealtimeDecoder

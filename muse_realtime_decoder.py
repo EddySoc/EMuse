@@ -173,13 +173,16 @@ class MuseRealtimeDecoder:
                     decoded.ppg[ch_name] = arr[:, ch_idx].tolist()
                 self.stats['ppg_samples'] += arr.shape[0]
 
-                # Update heart rate buffer using IR channel (index 0)
-                ir_samples = arr[:, 0].tolist()
-                self.ppg_buffer.extend(ir_samples)
-                if len(self.ppg_buffer) > 128:  # 2 seconds at 64Hz
+                # Use LI_NIR (index 4, inner left 850nm) for heart rate.
+                # The inner short-path sensors have the strongest pulsatile
+                # component; the outer channels (index 0) are for fNIRS.
+                hr_ch_idx = 4 if n_channels >= 5 else 0
+                ppg_samples = arr[:, hr_ch_idx].tolist()
+                self.ppg_buffer.extend(ppg_samples)
+                if len(self.ppg_buffer) > 320:  # Need at least 5s for reliable HR
                     self._calculate_heart_rate(decoded)
-                    if len(self.ppg_buffer) > 320:  # Keep max 5 seconds
-                        self.ppg_buffer = self.ppg_buffer[-320:]
+                    if len(self.ppg_buffer) > 640:  # Keep max 10 seconds
+                        self.ppg_buffer = self.ppg_buffer[-640:]
 
             if decoded.packet_type == 'SENSOR':
                 decoded.packet_type = 'OPTICS'
@@ -194,30 +197,42 @@ class MuseRealtimeDecoder:
 
     def _calculate_heart_rate(self, decoded: DecodedData):
         """Calculate heart rate from PPG buffer"""
-        if len(self.ppg_buffer) < 128:  # Need at least 2 seconds
+        if len(self.ppg_buffer) < 320:  # Need at least 5 seconds
+            return
+
+        if not SCIPY_AVAILABLE:
             return
 
         try:
-            signal = np.array(
+            from scipy.signal import butter, filtfilt, detrend as sp_detrend
+            sig = np.array(
                 self.ppg_buffer[-640:] if len(self.ppg_buffer) > 640
-                else self.ppg_buffer
+                else self.ppg_buffer,
+                dtype=float,
             )
 
-            # Detrend
-            signal = signal - np.mean(signal)
+            # Detrend and bandpass 0.5-2.5 Hz (30-150 BPM)
+            sig = sp_detrend(sig)
+            nyq = 64.0 / 2
+            b, a = butter(4, [0.5 / nyq, 2.5 / nyq], btype='band')
+            sig = filtfilt(b, a, sig)
+            sig = (sig - np.mean(sig)) / (np.std(sig) + 1e-9)
 
-            if not SCIPY_AVAILABLE:
-                return
-            peaks, _ = find_peaks(signal, distance=40, prominence=np.std(signal) * 0.3)
+            # prominence=0.6 prevents dicrotic notch from being counted as a beat
+            min_dist = int(0.4 * 64)  # max ~150 BPM
+            peaks, _ = find_peaks(sig, distance=min_dist, prominence=0.6)
+            if len(peaks) < 3:
+                peaks, _ = find_peaks(-sig, distance=min_dist, prominence=0.6)
 
-            if len(peaks) > 1:
-                peak_intervals = np.diff(peaks) / 64.0  # 64 Hz sampling
-                heart_rate = 60.0 / np.mean(peak_intervals)
-
-                if 40 < heart_rate < 200:  # Physiological range
-                    decoded.heart_rate = heart_rate
-                    self.last_heart_rate = heart_rate
-                    logger.debug("Calculated HR: %.1f BPM", heart_rate)
+            if len(peaks) >= 3:
+                ibis = np.diff(peaks) / 64.0
+                valid = ibis[(ibis > 0.4) & (ibis < 2.0)]  # 30-150 BPM
+                if len(valid) >= 2:
+                    heart_rate = 60.0 / np.mean(valid)
+                    if 40 < heart_rate < 150:
+                        decoded.heart_rate = heart_rate
+                        self.last_heart_rate = heart_rate
+                        logger.debug("Calculated HR: %.1f BPM", heart_rate)
         except Exception:
             pass
 

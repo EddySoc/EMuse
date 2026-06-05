@@ -7,7 +7,7 @@ import asyncio
 import sys
 import os
 import glob
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from muse_stream_client import MuseStreamClient
 from muse_discovery import find_muse_devices
@@ -44,7 +44,7 @@ async def record_session():
     print(f"\nRecording for {duration} seconds...")
     
     success = await client.connect_and_stream(
-        device.address,
+        device,
         duration_seconds=duration,
         preset='p1035'
     )

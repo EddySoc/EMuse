@@ -1,0 +1,81 @@
+[
+  {
+    "name": "ADHD Trainer",
+    "path": "examples/adhd_trainer.py",
+    "args": "{profile}",
+    "python": true
+  },
+  {
+    "name": "EEG Visualizer",
+    "path": "examples/eeg_visual.py",
+    "args": "",
+    "python": true
+  },
+  {
+    "name": "Hart Monitor",
+    "path": "examples/heart_visual.py",
+    "args": "",
+    "python": true
+  },
+  {
+    "name": "Beweging",
+    "path": "examples/movement_visual.py",
+    "args": "",
+    "python": true
+  },
+  {
+    "name": "LSL Visualizer",
+    "path": "examples/07_lsl_style_viz.py",
+    "args": "",
+    "python": true
+  },
+  {
+    "name": "NeuroEX",
+    "path": "../MuseMind/NeuroSky_Games/NeuroEx/EEG.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  },
+  {
+    "name": "MindLight",
+    "path": "../MuseMind/NeuroSky_Games/MindLight/MindLight.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  },
+  {
+    "name": "EEG Meditation",
+    "path": "../MuseMind/NeuroSky_Games/eegmeditation/EEG Meditation.exe",
+    "args": "",
+    "python": false,
+    "conn": "tcp"
+  },
+  {
+    "name": "BlinkZone",
+    "path": "../MuseMind/NeuroSky_Games/BlinkZone/BlinkZone.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  },
+  {
+    "name": "BrainBay",
+    "path": "../MuseMind/NeuroSky_Games/BrainBay/brainBay.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  },
+  {
+    "name": "BrainWave Visualizer",
+    "path": "../MuseMind/NeuroSky_Games/Brainwave Visualizer/Brainwave Visualizer.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  },
+  {
+    "name": "Math Trainer",
+    "path": "../MuseMind/NeuroSky_Games/Math Trainer/Math Trainer.exe",
+    "args": "",
+    "python": false,
+    "conn": "com"
+  }
+]

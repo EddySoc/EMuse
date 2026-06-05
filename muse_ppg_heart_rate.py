@@ -35,8 +35,9 @@ class HeartRateResult:
 class PPGHeartRateExtractor:
     """Extract heart rate from PPG data"""
 
-    def __init__(self, sample_rate: int = 64):
+    def __init__(self, sample_rate: int = 64, inverted: bool = False):
         self.sample_rate = sample_rate
+        self.inverted = inverted  # True for Muse 2 (dips at heartbeat, not peaks)
 
     def parse_ppg_packet(self, data: bytes, n_channels: int = 8) -> Optional[PPGData]:
         """
@@ -106,7 +107,7 @@ class PPGHeartRateExtractor:
         low_cut = 0.5 / nyquist
         high_cut = 4.0 / nyquist
 
-        b, a = signal.butter(4, [low_cut, high_cut], btype='band')
+        b, a = signal.butter(4, [low_cut, high_cut], btype='band', output='ba')
         ppg_filtered = signal.filtfilt(b, a, ppg_detrended)
 
         # Step 3: Find peaks (heartbeats)
@@ -114,12 +115,14 @@ class PPGHeartRateExtractor:
 
         min_distance = int(0.4 * sample_rate)  # Minimum 150 BPM
 
-        peaks, properties = find_peaks(
-            ppg_normalized,
-            distance=min_distance,
-            prominence=0.3,
-            height=0
-        )
+        # Search for peaks using protocol-defined polarity.
+        # Muse 2: PPG_INVERTED=True because blood absorption causes dips at heartbeats.
+        # Muse S: PPG_INVERTED=False (normal peaks).
+        primary   = -ppg_normalized if self.inverted else ppg_normalized
+        secondary =  ppg_normalized if self.inverted else -ppg_normalized
+        peaks, _ = find_peaks(primary, distance=min_distance, prominence=0.2)
+        if len(peaks) < 3:
+            peaks, _ = find_peaks(secondary, distance=min_distance, prominence=0.2)
 
         # Step 4: Calculate heart rate from peak intervals
         if len(peaks) < 3:
@@ -192,7 +195,7 @@ class PPGHeartRateExtractor:
         plt.subplot(2, 1, 2)
         ppg_detrended = signal.detrend(ppg_signal)
         nyquist = sample_rate / 2
-        b, a = signal.butter(4, [0.5/nyquist, 4.0/nyquist], btype='band')
+        b, a = signal.butter(4, [0.5/nyquist, 4.0/nyquist], btype='band', output='ba')
         ppg_filtered = signal.filtfilt(b, a, ppg_detrended)
 
         plt.plot(time_axis, ppg_filtered, 'g-', linewidth=0.8)

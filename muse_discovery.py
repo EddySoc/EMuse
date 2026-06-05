@@ -4,8 +4,9 @@ Simple Bluetooth device discovery for Muse headsets
 """
 
 import asyncio
-from typing import List, Optional, Dict, Any
-from dataclasses import dataclass
+import os
+from typing import List, Optional, Dict, Any, Any as BLEDeviceType
+from dataclasses import dataclass, field
 from bleak import BleakScanner, BleakClient
 
 
@@ -15,6 +16,7 @@ class MuseDevice:
     name: str
     address: str
     rssi: int = -100
+    ble_device: object = field(default=None, repr=False)  # Raw BLEDevice for direct connection
     
     def __str__(self):
         """String representation"""
@@ -22,44 +24,66 @@ class MuseDevice:
         return f"{self.name} ({self.address}) - Signal: {signal}"
 
 
-async def find_muse_devices(timeout: float = 5.0) -> List[MuseDevice]:
+async def find_muse_devices(timeout: float = 10.0) -> List[MuseDevice]:
     """
-    Scan for nearby Muse devices
-    
+    Scan for nearby Muse devices using detection callbacks (more reliable on Windows).
+
     Args:
         timeout: Scan timeout in seconds
-        
+
     Returns:
         List of discovered Muse devices
-        
+
     Example:
         devices = await find_muse_devices()
         for device in devices:
             print(device)
     """
-    print(f"Scanning for Muse devices ({timeout}s)...")
-    
-    devices = []
+    # Als de launcher het adres al weet: direct teruggeven, geen scan nodig.
+    # BleakClient kan op Windows direct verbinden via adresstring.
+    preset_address = os.environ.get("MUSE_ADDRESS", "").strip()
+    if preset_address:
+        preset_name = os.environ.get("MUSE_NAME", "Muse").strip()
+        print(f"Apparaat bekend: {preset_name} ({preset_address}) — scan overgeslagen.")
+        return [MuseDevice(name=preset_name, address=preset_address, rssi=-60)]
+
+    print(f"Scannen naar Muse-apparaat (max {timeout}s, stopt zodra gevonden)...")
+
+    found: dict = {}  # address -> (BLEDevice, AdvertisementData)
+    stop_event = asyncio.Event()
+
+    def detection_callback(device, advertisement_data):
+        if device.name and "Muse" in device.name:
+            if device.address not in found:
+                found[device.address] = (device, advertisement_data)
+                rssi = advertisement_data.rssi if advertisement_data.rssi is not None else -100
+                signal = "Sterk" if rssi > -60 else "Gemiddeld" if rssi > -75 else "Zwak"
+                print(f"  Gevonden: {device.name} ({device.address}) — Signaal: {signal}")
+                stop_event.set()  # stop direct na eerste treffer
+
     try:
-        discovered = await BleakScanner.discover(timeout=timeout)
-        
-        for device in discovered:
-            # Check if it's a Muse device
-            if device.name and "Muse" in device.name:
-                muse = MuseDevice(
-                    name=device.name,
-                    address=device.address,
-                    rssi=getattr(device, 'rssi', -100)
-                )
-                devices.append(muse)
-                print(f"  Found: {muse}")
-    
+        async with BleakScanner(detection_callback=detection_callback):
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
     except Exception as e:
-        print(f"Scan error: {e}")
-    
+        print(f"Scanfout: {e}")
+
+    devices = []
+    for address, (device, advertisement_data) in found.items():
+        rssi = advertisement_data.rssi if advertisement_data.rssi is not None else -100
+        muse = MuseDevice(
+            name=device.name,
+            address=device.address,
+            rssi=rssi,
+            ble_device=device,
+        )
+        devices.append(muse)
+
     if not devices:
-        print("No Muse devices found")
-    
+        print("Geen Muse-apparaat gevonden")
+
     return devices
 
 

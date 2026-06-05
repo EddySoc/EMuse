@@ -14,8 +14,9 @@ import os
 import threading
 import numpy as np
 from collections import deque
+from scipy.signal import find_peaks, butter, filtfilt, detrend
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     from bleak.backends.winrt.util import allow_sta
@@ -32,32 +33,81 @@ from muse_discovery import find_muse_devices
 # Global state
 current_hr = 0
 hr_history = deque(maxlen=60)  # Last 60 heart rate values
-ppg_buffer = deque(maxlen=320)  # For HR calculation if needed
+ppg_buffer = deque(maxlen=640)  # 10 seconds at 64 Hz for local HR calc
 connected = False
+ppg_total = 0          # debug: total PPG samples received
+hr_from_callback = False  # did we ever get HR from the stream client?
 
 import queue
 data_queue = queue.Queue()
 
+SAMPLE_RATE = 64  # Muse PPG Hz
+
+def _compute_hr_from_buffer(buf):
+    """Compute heart rate from a PPG sample buffer. Returns BPM or 0.
+
+    Works for both Muse 2 (inverted PPG: dips = heartbeats) and
+    Muse S (normal PPG: peaks = heartbeats) by trying both polarities
+    and keeping whichever gives the most regular inter-beat intervals.
+    """
+    if len(buf) < SAMPLE_RATE * 3:
+        return 0
+    sig = np.array(buf, dtype=float)
+    sig = detrend(sig)
+    nyq = SAMPLE_RATE / 2
+    # Upper limit 2.5 Hz (150 BPM) to cut second harmonic and noise
+    b, a = butter(4, [0.5 / nyq, 2.5 / nyq], btype='band')
+    sig = filtfilt(b, a, sig)
+    sig = (sig - np.mean(sig)) / (np.std(sig) + 1e-9)
+    dist = int(0.4 * SAMPLE_RATE)  # minimum distance = max ~150 BPM
+
+    best_hr = 0
+    best_std = float('inf')
+    for polarity in (1, -1):  # try peaks, then dips (Muse 2 is inverted)
+        peaks, _ = find_peaks(polarity * sig, distance=dist, prominence=0.6)
+        if len(peaks) < 3:
+            continue
+        ibis = np.diff(peaks / SAMPLE_RATE)
+        valid = ibis[(ibis > 0.4) & (ibis < 2.0)]  # 30–150 BPM range
+        if len(valid) < 2:
+            continue
+        hr = 60.0 / np.mean(valid)
+        if not (40 < hr < 150):
+            continue
+        ibi_std = np.std(valid)
+        if ibi_std < best_std:  # prefer the more regular (= more realistic) result
+            best_std = ibi_std
+            best_hr = round(hr, 1)
+    return best_hr
+
 def process_ppg(data):
+    global ppg_total
     channels = data.get('channels', {})
     if channels:
-        # Use first available channel (LO_NIR is best for HR)
+        # Use first available channel (works for Muse 2: PPG1/PPG3,
+        # and Muse S: auto-selected by stream client)
         for ch_name, samples in channels.items():
-            if isinstance(samples, list) and len(samples) > 0:
-                data_queue.put(('ppg', samples))
+            if len(samples) > 0:
+                ppg_total += len(samples)
+                data_queue.put(('ppg', list(samples)))
+                if ppg_total % 320 == 0:   # print every ~5 s
+                    print(f"[PPG] {ppg_total} samples ontvangen (kanaal: {ch_name})")
                 break
 
 def process_heart_rate(hr):
+    global hr_from_callback
     if hr and hr > 0:
+        print(f"[HR] Hartslag via callback: {hr:.0f} BPM")
+        hr_from_callback = True
         data_queue.put(('hr', hr))
 
-async def stream_data(device_address: str):
+async def stream_data(device):
     global connected
     
     client = MuseStreamClient(
         save_raw=False,
         decode_realtime=True,
-        verbose=False
+        verbose=True
     )
     
     client.on_ppg(process_ppg)
@@ -65,9 +115,9 @@ async def stream_data(device_address: str):
     
     print(f"Connecting to Muse...")
     connected = await client.connect_and_stream(
-        device_address,
+        device,
         duration_seconds=300,  # 5 minutes
-        preset='p1035'
+        preset='p22'           # EEG + PPG (geen ACC nodig voor hartslag)
     )
     
     if not connected:
@@ -76,24 +126,28 @@ async def stream_data(device_address: str):
 def update_display():
     """Update the display"""
     global current_hr
-    
+
     # Process queued data
     for _ in range(20):
         try:
             data_type, data = data_queue.get_nowait()
-            
+
             if data_type == 'ppg':
                 ppg_buffer.extend(data)
-                # Keep buffer size manageable
-                while len(ppg_buffer) > 320:
-                    ppg_buffer.popleft()
-            
+
             elif data_type == 'hr':
                 current_hr = data
                 hr_history.append(data)
-                
+
         except queue.Empty:
             break
+
+    # Fallback: compute HR locally from PPG buffer when callback hasn't fired
+    if not hr_from_callback and len(ppg_buffer) >= SAMPLE_RATE * 5:
+        computed = _compute_hr_from_buffer(ppg_buffer)
+        if computed > 0:
+            current_hr = computed
+            hr_history.append(computed)
     
     # Update heart rate display
     if current_hr > 0:
@@ -141,13 +195,14 @@ def update_display():
     
     # Update status based on actual data reception
     if current_hr > 0:
-        status_text.setText(f"Receiving data")
+        src = "callback" if hr_from_callback else "lokaal berekend"
+        status_text.setText(f"Ontvangen  ({src})")
         status_text.setColor('#4CAF50')
-    elif len(ppg_buffer) > 0:
-        status_text.setText(f"Waiting for heart rate...")
+    elif ppg_total > 0:
+        status_text.setText(f"PPG actief: {ppg_total} samples — hartslag berekenen...")
         status_text.setColor('#FFC107')
     else:
-        status_text.setText("Connecting...")
+        status_text.setText("Verbinden...")
         status_text.setColor('#9E9E9E')
 
 def main():
@@ -158,7 +213,7 @@ def main():
     
     # Find device
     print("Searching for Muse device...")
-    devices = asyncio.run(find_muse_devices(timeout=3.0))
+    devices = asyncio.run(find_muse_devices(timeout=10.0))
     if not devices:
         print("No device found!")
         return
@@ -236,7 +291,7 @@ def main():
     
     # Start streaming
     stream_thread = threading.Thread(
-        target=lambda: asyncio.run(stream_data(device.address)),
+        target=lambda: asyncio.run(stream_data(device)),
         daemon=True
     )
     stream_thread.start()
