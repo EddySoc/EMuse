@@ -58,3 +58,4 @@ docs/_build/
 btsnoop_hci.log
 bluetooth_hci.pcap
 bugreport*.zip
+oldfiles/
