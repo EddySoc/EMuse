@@ -59,3 +59,11 @@ btsnoop_hci.log
 bluetooth_hci.pcap
 bugreport*.zip
 oldfiles/
+# Added by Git Quick Push
+*.pyo
+*.pyd
+.venv/
+*.spec
+.mypy_cache/
+.ruff_cache/
+Thumbs.db

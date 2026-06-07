@@ -3,7 +3,8 @@
     "name": "ADHD Trainer",
     "path": "examples/adhd_trainer.py",
     "args": "{profile}",
-    "python": true
+    "python": true,
+    "conn": "tcp"
   },
   {
     "name": "EEG Visualizer",
@@ -77,5 +78,12 @@
     "args": "",
     "python": false,
     "conn": "com"
+  },
+  {
+    "name": "BrainTrough",
+    "path": "../../Program Files (x86)/BrainThrough/BrainThrough.exe",
+    "args": "",
+    "python": false,
+    "conn": "none"
   }
 ]

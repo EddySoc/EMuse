@@ -13,6 +13,7 @@ Muse 2 moet aan staan en Bluetooth moet actief zijn.
 """
 
 import asyncio
+import json
 import tkinter as tk
 from tkinter import ttk
 import threading
@@ -575,6 +576,84 @@ async def run_trainer(shared: dict, lock: threading.Lock,
             shared['connected'] = False
             shared['status']    = "Verbinding verbroken."
 
+
+async def run_trainer_tcp(shared: dict,
+                          lock: threading.Lock,
+                          stop_evt: threading.Event,
+                          host: str,
+                          port: int) -> None:
+    """Lees eSense-data via de lokale bridge TCP-stream."""
+    start_time = time.time()
+
+    while not stop_evt.is_set():
+        with lock:
+            shared['status'] = f"Bridge TCP verbinden met {host}:{port}..."
+
+        reader = None
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=8.0,
+            )
+
+            with lock:
+                shared['connected'] = True
+                shared['status'] = "Verbonden via bridge (TCP)."
+
+            buffer = ""
+            while not stop_evt.is_set():
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=4.0)
+                if not chunk:
+                    raise ConnectionError("bridge TCP verbinding gesloten")
+
+                buffer += chunk.decode("utf-8", errors="ignore")
+                while "\r" in buffer:
+                    line, buffer = buffer.split("\r", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload = json.loads(line)
+                    except Exception:
+                        continue
+
+                    es = payload.get('eSense') or {}
+                    attn = int(es.get('attention', 0) or 0)
+                    medi = int(es.get('meditation', 0) or 0)
+                    poor = int(payload.get('poorSignalLevel', 200) or 200)
+                    elapsed = int(time.time() - start_time)
+
+                    if poor >= 130:
+                        status = "Verbonden via bridge (TCP) — zet de hoofdband op."
+                    else:
+                        status = "Verbonden via bridge (TCP)."
+
+                    with lock:
+                        shared['focus'] = float(attn)
+                        shared['elapsed'] = elapsed
+                        shared['attention'] = attn
+                        shared['meditation'] = medi
+                        shared['status'] = status
+                        shared['connected'] = True
+
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            with lock:
+                shared['connected'] = False
+                shared['status'] = "Bridge TCP niet bereikbaar — opnieuw proberen..."
+            await asyncio.sleep(1.5)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    with lock:
+        shared['connected'] = False
+        shared['status'] = "Verbinding verbroken."
+
 # ---------------------------------------------------------------------------
 # Hoofdprogramma
 # ---------------------------------------------------------------------------
@@ -607,10 +686,20 @@ def main() -> None:
     root    = tk.Tk()
     trainer = FocusTrainer(root, shared, lock)
 
+    conn_mode = os.environ.get("AMUSED_CONN", "ble").strip().lower()
+    tcp_host  = os.environ.get("AMUSED_TCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        tcp_port = int(os.environ.get("AMUSED_TCP_PORT", "13854"))
+    except Exception:
+        tcp_port = 13854
+
     def run_async() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(run_trainer(shared, lock, stop_evt))
+        if conn_mode == "tcp":
+            loop.run_until_complete(run_trainer_tcp(shared, lock, stop_evt, tcp_host, tcp_port))
+        else:
+            loop.run_until_complete(run_trainer(shared, lock, stop_evt))
         loop.close()
 
     async_thread = threading.Thread(target=run_async, daemon=True)

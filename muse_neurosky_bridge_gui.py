@@ -69,6 +69,8 @@ try:
 except ImportError as _e:
     _IMPORTS_OK = False
     _IMPORT_ERROR = str(_e)
+    find_muse_devices = None  # type: ignore[assignment]
+    MuseStreamClient = None   # type: ignore[assignment]
 
 try:
     import serial  # noqa: F401  (optioneel)
@@ -139,7 +141,7 @@ def delete_profile(name: str) -> None:
 # ---------------------------------------------------------------------------
 
 _DEFAULT_APPS: list = [
-    {"name": "ADHD Trainer",    "path": "examples/adhd_trainer.py",       "args": "{profile}", "python": True,  "conn": "ble"},
+    {"name": "ADHD Trainer",    "path": "examples/adhd_trainer.py",       "args": "{profile}", "python": True,  "conn": "tcp"},
     {"name": "EEG Visualizer",  "path": "examples/eeg_visual.py",         "args": "", "python": True,  "conn": "ble"},
     {"name": "Hart Monitor",    "path": "examples/heart_visual.py",       "args": "", "python": True,  "conn": "ble"},
     {"name": "Beweging",        "path": "examples/movement_visual.py",    "args": "", "python": True,  "conn": "ble"},
@@ -203,6 +205,10 @@ BANDS = [
 _BLINK_THRESHOLD_UV: float = 300.0
 # Amplitude waarbij blinkStrength zijn maximum (255) bereikt (µV).
 _BLINK_MAX_UV: float = 700.0
+# Beneden deze RMS is contact meestal te zwak/niet gedragen (µV).
+_MIN_CONTACT_RMS_UV: float = 5.0
+# Boven deze RMS is contactkwaliteit in de praktijk meestal bruikbaar (µV).
+_GOOD_CONTACT_RMS_UV: float = 20.0
 
 
 def _band_power(samples: list, fs: int, lo: float, hi: float) -> float:
@@ -248,6 +254,32 @@ def _calc_eye_gaze(af7: list, af8: list) -> int:
     return gaze
 
 
+def _estimate_poor_signal_level(eeg_buf: dict, win_samples: int) -> int:
+    """Estimate ThinkGear-like poorSignalLevel (0 good .. 200 poor)."""
+    channel_rms = []
+    for ch in ("TP9", "AF7", "AF8", "TP10"):
+        data = eeg_buf.get(ch, [])
+        if len(data) < max(32, win_samples // 2):
+            continue
+        arr = np.array(data[-win_samples:], dtype=float)
+        arr -= arr.mean()
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        channel_rms.append(rms)
+
+    if len(channel_rms) < 2:
+        return 200
+
+    score = float(np.mean(channel_rms))
+    if score <= _MIN_CONTACT_RMS_UV:
+        return 200
+    if score >= _GOOD_CONTACT_RMS_UV:
+        return 0
+
+    # Lineair tussen drempels: lage RMS => slechter signaal.
+    t = (score - _MIN_CONTACT_RMS_UV) / (_GOOD_CONTACT_RMS_UV - _MIN_CONTACT_RMS_UV)
+    return int(round((1.0 - t) * 200.0))
+
+
 def compute_tgc_payload(eeg_buf: dict, profile: dict) -> dict:
     """Berekent ThinkGear JSON vanuit Muse 2 EEG-data."""
     win        = int(profile.get("eeg_window_secs", 2))
@@ -264,15 +296,31 @@ def compute_tgc_payload(eeg_buf: dict, profile: dict) -> dict:
     if samp is None:
         return {}
 
+    poor_signal = _estimate_poor_signal_level(eeg_buf, EEG_FS * win)
+
     # Bereken blinkStrength en oogpositie (AF7/AF8 nodig voor gaze)
     af7 = eeg_buf.get("AF7", [])
     af8 = eeg_buf.get("AF8", [])
     blink_strength = _calc_blink_strength(samp)
     eye_gaze = _calc_eye_gaze(af7, af8)
 
+    # Slecht contact: geen nieuwe attention/meditatie berekenen.
+    if poor_signal >= 120:
+        return {
+            "poorSignalLevel": poor_signal,
+            "no_contact": True,
+            "blinkStrength": 0,
+            "eyeGaze": eye_gaze,
+        }
+
     # Bij knipperartifact: geef blink door maar vries attention/meditatie in
     if blink_strength > 0:
-        return {"artifact": True, "blinkStrength": blink_strength, "eyeGaze": eye_gaze}
+        return {
+            "artifact": True,
+            "poorSignalLevel": poor_signal,
+            "blinkStrength": blink_strength,
+            "eyeGaze": eye_gaze,
+        }
 
     # Acht ThinkGear bandvermogens
     eeg_power = {
@@ -303,7 +351,7 @@ def compute_tgc_payload(eeg_buf: dict, profile: dict) -> dict:
         meditation = int(min(99, max(1, alpha / (alpha + beta)  * 130 * medi_sc / 1.3)))
 
     return {
-        "poorSignalLevel": 0,
+        "poorSignalLevel": poor_signal,
         "eSense": {"attention": attention, "meditation": meditation},
         "eegPower": eeg_power,
         "blinkStrength": 0,
@@ -410,6 +458,11 @@ class BridgeEngine:
             self.state["connected"]   = False
             self.state["device_name"] = ""
             self.state["status"]      = "Standby"
+            self.state["attention"]   = 0
+            self.state["meditation"]  = 0
+            self.state["eeg_power"]   = {}
+            self.state["eye_gaze"]    = 0
+            self.state["poor_signal"] = 200
             self.state["com_status"]  = ""
             self.state["com_pps"]     = 0
             self.state["rx_pps"]      = 0
@@ -421,8 +474,11 @@ class BridgeEngine:
         if not _IMPORTS_OK:
             self.log(f"Importfout: {_IMPORT_ERROR}")
             return
+        assert find_muse_devices is not None
+        assert MuseStreamClient is not None
 
         self._stop_event = asyncio.Event()
+        stop_event = self._stop_event
         profile = self._profile
 
         # ── Apparaat zoeken ──────────────────────────────────────────────
@@ -589,7 +645,7 @@ class BridgeEngine:
             self.state["tcp_clients"] = len(self._tcp_clients)
             self.log(f"TCP-app verbonden: {addr[0]}:{addr[1]}")
             try:
-                while not self._stop_event.is_set():
+                while not stop_event.is_set():
                     if payload_ref:
                         try:
                             writer.write((json.dumps(payload_ref) + "\r").encode())
@@ -630,59 +686,114 @@ class BridgeEngine:
         loop = asyncio.get_event_loop()
         serial_tx_count = 0
         serial_tx_mark = loop.time()
+        contact_ok = False
+        good_contact_count = 0
+        bad_contact_count = 0
+        good_signal_threshold = 80
+        bad_signal_threshold = 130
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 # Keep a more headset-like cadence for NeuroSky apps.
                 await asyncio.sleep(0.05)
                 try:
-                    payload = compute_tgc_payload(self._eeg_buf, profile)
-                except Exception:
-                    payload = {}
-
-                if payload and not payload.get("artifact"):
-                    # EMA-smoothing (alpha=0.35): nieuwe waarde weegt 35%, vorige 65%
-                    _ema = 0.35
-                    self._smooth_attn = _ema * payload["eSense"]["attention"] + (1 - _ema) * self._smooth_attn
-                    self._smooth_medi = _ema * payload["eSense"]["meditation"] + (1 - _ema) * self._smooth_medi
-                    attn = int(round(self._smooth_attn))
-                    medi = int(round(self._smooth_medi))
-                    payload["eSense"]["attention"]  = attn
-                    payload["eSense"]["meditation"] = medi
-                    payload_ref.update(payload)
-                    self.state["attention"]  = attn
-                    self.state["meditation"] = medi
-                    self.state["eeg_power"]  = payload.get("eegPower", {})
-                    self.state["eye_gaze"]   = payload.get("eyeGaze", 0)
-                elif payload and payload.get("artifact"):
-                    # Knipperartifact: stuur blinkStrength door, vries attention/meditatie in
-                    attn = int(round(self._smooth_attn))
-                    medi = int(round(self._smooth_medi))
-                    blink_pkt = {
-                        "poorSignalLevel": 0,
-                        "eSense": {"attention": attn, "meditation": medi},
-                        "eegPower":    payload_ref.get("eegPower", {}),
-                        "blinkStrength": payload["blinkStrength"],
-                        "eyeGaze":     payload.get("eyeGaze", 0),
-                    }
-                    payload_ref.update(blink_pkt)
-                    self.state["attention"]  = attn
-                    self.state["meditation"] = medi
-                    self.state["eye_gaze"]   = payload.get("eyeGaze", 0)
-                else:
-                    attn = int(round(self._smooth_attn))
-                    medi = int(round(self._smooth_medi))
-
-                # COM-poort schrijven na elk geldig resultaat
-                if (payload or True) and com_port and com_port.is_open:
                     try:
-                        raw_src = self._eeg_buf.get("AF7") or self._eeg_buf.get("TP9") or []
-                        raw_wave = int(raw_src[-1]) if raw_src else 0
-                        pkt = build_serial_packet(attn, medi, self.state.get("eeg_power", {}), raw_wave)
-                        await loop.run_in_executor(None, _write_all_serial, com_port, pkt)
-                        self.state["com_status"] = "OK"
-                        serial_tx_count += 1
+                        payload = compute_tgc_payload(self._eeg_buf, profile)
                     except Exception:
-                        self.state["com_status"] = "FOUT"
+                        payload = {}
+
+                    poor_signal = int(payload.get("poorSignalLevel", 200)) if payload else 200
+                    self.state["poor_signal"] = poor_signal
+
+                    # Contact-hysterese: voorkom flapperen tussen wel/niet gedragen.
+                    if poor_signal <= good_signal_threshold:
+                        good_contact_count += 1
+                        bad_contact_count = 0
+                    elif poor_signal >= bad_signal_threshold:
+                        bad_contact_count += 1
+                        good_contact_count = 0
+
+                    if not contact_ok and good_contact_count >= 10:
+                        contact_ok = True
+                    elif contact_ok and bad_contact_count >= 6:
+                        contact_ok = False
+
+                    if (not contact_ok) or (payload and payload.get("no_contact")):
+                        # Zonder stabiel contact: houd eSense vast op 0 om ruiswaarden te onderdrukken.
+                        self._smooth_attn = 0.0
+                        self._smooth_medi = 0.0
+                        attn = 0
+                        medi = 0
+                        hold_pkt = {
+                            "poorSignalLevel": poor_signal,
+                            "eSense": {"attention": 0, "meditation": 0},
+                            "eegPower": payload_ref.get("eegPower", {}),
+                            "blinkStrength": 0,
+                            "eyeGaze": 0,
+                        }
+                        payload_ref.update(hold_pkt)
+                        self.state["attention"] = 0
+                        self.state["meditation"] = 0
+                        self.state["eye_gaze"] = 0
+                        self.state["eeg_power"] = payload_ref.get("eegPower", {})
+                    elif payload and payload.get("artifact"):
+                        # Knipperartifact: stuur blinkStrength door, vries attention/meditatie in.
+                        attn = int(round(self._smooth_attn))
+                        medi = int(round(self._smooth_medi))
+                        blink_pkt = {
+                            "poorSignalLevel": poor_signal,
+                            "eSense": {"attention": attn, "meditation": medi},
+                            "eegPower": payload_ref.get("eegPower", {}),
+                            "blinkStrength": payload.get("blinkStrength", 0),
+                            "eyeGaze": payload.get("eyeGaze", 0),
+                        }
+                        payload_ref.update(blink_pkt)
+                        self.state["attention"] = attn
+                        self.state["meditation"] = medi
+                        self.state["eye_gaze"] = payload.get("eyeGaze", 0)
+                    elif payload and isinstance(payload.get("eSense"), dict):
+                        # EMA-smoothing (alpha=0.35): nieuwe waarde weegt 35%, vorige 65%
+                        _ema = 0.35
+                        self._smooth_attn = _ema * payload["eSense"]["attention"] + (1 - _ema) * self._smooth_attn
+                        self._smooth_medi = _ema * payload["eSense"]["meditation"] + (1 - _ema) * self._smooth_medi
+                        attn = int(round(self._smooth_attn))
+                        medi = int(round(self._smooth_medi))
+                        payload["eSense"]["attention"] = attn
+                        payload["eSense"]["meditation"] = medi
+                        payload_ref.update(payload)
+                        self.state["attention"] = attn
+                        self.state["meditation"] = medi
+                        self.state["eeg_power"] = payload.get("eegPower", {})
+                        self.state["eye_gaze"] = payload.get("eyeGaze", 0)
+                    elif payload:
+                        # Onvolledige payload: houd laatste stabiele waarden aan.
+                        attn = int(round(self._smooth_attn))
+                        medi = int(round(self._smooth_medi))
+                        safe_pkt = {
+                            "poorSignalLevel": poor_signal,
+                            "eSense": {"attention": attn, "meditation": medi},
+                            "eegPower": payload_ref.get("eegPower", {}),
+                            "blinkStrength": payload.get("blinkStrength", 0),
+                            "eyeGaze": payload.get("eyeGaze", 0),
+                        }
+                        payload_ref.update(safe_pkt)
+                    else:
+                        attn = int(round(self._smooth_attn))
+                        medi = int(round(self._smooth_medi))
+
+                    # COM-poort schrijven na elk geldig resultaat
+                    if (payload or True) and com_port and com_port.is_open:
+                        try:
+                            raw_src = self._eeg_buf.get("AF7") or self._eeg_buf.get("TP9") or []
+                            raw_wave = int(raw_src[-1]) if raw_src else 0
+                            pkt = build_serial_packet(attn, medi, self.state.get("eeg_power", {}), raw_wave)
+                            await loop.run_in_executor(None, _write_all_serial, com_port, pkt)
+                            self.state["com_status"] = "OK"
+                            serial_tx_count += 1
+                        except Exception:
+                            self.state["com_status"] = "FOUT"
+                except Exception as loop_exc:
+                    self.log(f"Loopfout hersteld: {type(loop_exc).__name__}: {loop_exc}")
+                    continue
 
                 now = loop.time()
                 if now - serial_tx_mark >= 1.0:
@@ -732,6 +843,8 @@ class BridgeEngine:
         if not _IMPORTS_OK:
             self.log(f"Importfout: {_IMPORT_ERROR}")
             return {}
+        assert find_muse_devices is not None
+        assert MuseStreamClient is not None
 
         # Als de bridge al verbonden is, hergebruik dan de live BLE-stroom.
         # De Muse 2 ondersteunt maar één verbinding tegelijk.
@@ -887,6 +1000,7 @@ class App(tk.Tk):
             "status":      "Niet verbonden",
             "attention":   0,
             "meditation":  0,
+            "poor_signal": 200,
             "eeg_power":   {},
             "tcp_clients": 0,
             "com_status":  "",
@@ -946,6 +1060,9 @@ class App(tk.Tk):
         self._battery_bar.pack(side="left", padx=(4, 4))
         self._battery_lbl = ttk.Label(sb, text="—", width=4, anchor="w")
         self._battery_lbl.pack(side="left")
+        ttk.Label(sb, text="Signaal:").pack(side="left", padx=(10, 0))
+        self._signal_lbl = ttk.Label(sb, text="—", width=12, anchor="w", foreground="gray")
+        self._signal_lbl.pack(side="left", padx=(4, 0))
 
         ttk.Separator(self, orient="horizontal").pack(fill="x")
 
@@ -1046,7 +1163,7 @@ class App(tk.Tk):
         self._log_text.pack(side="left", fill="both", expand=True)
         sb_log.pack(side="right", fill="y")
 
-    def _build_meter(self, parent: ttk.Frame, label: str, var: tk.IntVar, row: int) -> None:
+    def _build_meter(self, parent: tk.Misc, label: str, var: tk.IntVar, row: int) -> None:
         ttk.Label(parent, text=label, width=12).grid(row=row, column=0, sticky="w")
         bar = ttk.Progressbar(parent, variable=var, maximum=99, length=280)
         bar.grid(row=row, column=1, padx=6, pady=3)
@@ -1353,13 +1470,17 @@ class App(tk.Tk):
         try:
             is_python = app.get("python", True)
             cmd = ([sys.executable, path] + args) if is_python else ([path] + args)
+            launch_env = os.environ.copy()
+            launch_env["AMUSED_CONN"] = str(conn).lower()
+            launch_env["AMUSED_TCP_HOST"] = str(self._profile.get("tcp_host", "127.0.0.1"))
+            launch_env["AMUSED_TCP_PORT"] = str(int(self._profile.get("tcp_port", 13854)))
 
             # External Windows apps (NeuroSky tools) often load DLLs via
             # relative paths like "./ThinkGear.dll" and therefore require
             # their own folder as working directory.
             launch_cwd = _BASE if is_python else os.path.dirname(path)
 
-            proc = subprocess.Popen(cmd, cwd=launch_cwd)
+            proc = subprocess.Popen(cmd, cwd=launch_cwd, env=launch_env)
             self._running_procs[name] = proc
             ts = datetime.datetime.now().strftime("%H:%M:%S")
             self._append_log(f"[{ts}]  [{name}] gestart (PID {proc.pid})")
@@ -1413,12 +1534,15 @@ class App(tk.Tk):
             ("none", "Geen (geen verbinding nodig / eigen instelling)"),
         ]
 
-        pad = dict(padx=8, pady=4)
-        ttk.Label(dlg, text="Naam:").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Entry(dlg, textvariable=sv_name, width=44).grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Label(dlg, text="Naam:").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        ttk.Entry(dlg, textvariable=sv_name, width=44).grid(
+            row=0, column=1, columnspan=2, sticky="ew", padx=8, pady=4
+        )
 
-        ttk.Label(dlg, text="Pad:").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(dlg, textvariable=sv_path, width=44).grid(row=1, column=1, sticky="ew", **pad)
+        ttk.Label(dlg, text="Pad:").grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        ttk.Entry(dlg, textvariable=sv_path, width=44).grid(
+            row=1, column=1, sticky="ew", padx=8, pady=4
+        )
 
         def browse():
             p = filedialog.askopenfilename(
@@ -1437,18 +1561,20 @@ class App(tk.Tk):
 
         ttk.Button(dlg, text="…", width=3, command=browse).grid(row=1, column=2, padx=(0, 8), pady=4)
 
-        ttk.Label(dlg, text="Argumenten:").grid(row=2, column=0, sticky="w", **pad)
-        ttk.Entry(dlg, textvariable=sv_args, width=44).grid(row=2, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Label(dlg, text="Argumenten:").grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        ttk.Entry(dlg, textvariable=sv_args, width=44).grid(
+            row=2, column=1, columnspan=2, sticky="ew", padx=8, pady=4
+        )
 
         ttk.Checkbutton(dlg, text="Python script  (start met huidige Python-interpreter)",
-                        variable=bv_python).grid(row=3, column=0, columnspan=3, sticky="w", **pad)
+                        variable=bv_python).grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=4)
 
-        ttk.Label(dlg, text="Verbinding:").grid(row=4, column=0, sticky="w", **pad)
+        ttk.Label(dlg, text="Verbinding:").grid(row=4, column=0, sticky="w", padx=8, pady=4)
         conn_cb = ttk.Combobox(
             dlg, textvariable=sv_conn, state="readonly", width=44,
             values=[v for _, v in _CONN_OPTS],
         )
-        conn_cb.grid(row=4, column=1, columnspan=2, sticky="ew", **pad)
+        conn_cb.grid(row=4, column=1, columnspan=2, sticky="ew", padx=8, pady=4)
         # Zet combobox op beschrijving i.p.v. sleutel
         _key2desc = {k: d for k, d in _CONN_OPTS}
         _desc2key = {d: k for k, d in _CONN_OPTS}
@@ -1599,6 +1725,17 @@ class App(tk.Tk):
             else:
                 self._battery_bar.config(value=0)
                 self._battery_lbl.config(text="—")
+
+            poor_signal = int(s.get("poor_signal", 200))
+            quality_pct = int(max(0, min(100, round((200 - poor_signal) / 2))))
+            if not connected:
+                self._signal_lbl.config(text="—", foreground="gray")
+            elif poor_signal <= 60:
+                self._signal_lbl.config(text=f"Goed ({quality_pct}%)", foreground="green")
+            elif poor_signal <= 120:
+                self._signal_lbl.config(text=f"Matig ({quality_pct}%)", foreground="orange")
+            else:
+                self._signal_lbl.config(text=f"Slecht ({quality_pct}%)", foreground="red")
 
             # Meters
             self._attn_var.set(s.get("attention", 0))

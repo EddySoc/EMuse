@@ -80,6 +80,8 @@ class MuseStreamClient:
         # Device info
         self.device_info = {}
         self.device_type: Optional[str] = None  # 'athena' or 'muse2'
+        self._muse2_low_battery_candidate: Optional[int] = None
+        self._muse2_low_battery_candidate_count = 0
 
         # Muse 2 PPG heart rate state
         self._muse2_ppg_buffer: list = []
@@ -138,6 +140,25 @@ class MuseStreamClient:
         if self.verbose:
             timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
             print(f"[{timestamp}] {message}")
+
+    def _normalize_battery_percent(self, value: Any) -> Optional[int]:
+        """Normalize battery value to 0..100 percent.
+
+        Some Muse firmwares report battery as bars (0..5) via control JSON.
+        In that case map bars to percentage (5 -> 100).
+        """
+        try:
+            iv = int(float(value))
+        except Exception:
+            return None
+
+        if 0 <= iv <= 5:
+            return iv * 20
+        if 10 <= iv <= 100:
+            return iv
+        if iv in (6, 7, 8, 9):
+            return None
+        return None
     
     async def find_device(self, name_filter: str = "Muse") -> Optional[Any]:
         """Find Muse device
@@ -210,6 +231,12 @@ class MuseStreamClient:
 
                 import json
                 info = json.loads(json_str)
+
+                if 'bp' in info:
+                    bp_norm = self._normalize_battery_percent(info.get('bp'))
+                    if bp_norm is not None:
+                        info['bp'] = bp_norm
+
                 self.device_info.update(info)
 
                 if self.verbose:
@@ -226,17 +253,56 @@ class MuseStreamClient:
         try:
             if not data:
                 return
-            # Muse 2 battery payloads often contain one or more status/flag bytes.
-            # Prefer a real percentage byte and ignore zero-valued padding/flags.
-            bp = None
-            for value in data:
-                if 1 <= int(value) <= 100:
-                    bp = int(value)
+
+            def _pick_percent(buf: bytes) -> Optional[int]:
+                # 1-byte payload can be a direct Battery Level characteristic.
+                if len(buf) == 1:
+                    iv = int(buf[0])
+                    return iv if 0 <= iv <= 100 else None
+
+                # Muse 2 packets often start with a 2-byte sequence number.
+                payload = buf[2:] if len(buf) >= 3 else buf
+
+                candidates = [int(v) for v in payload if 0 <= int(v) <= 100]
+                if not candidates:
+                    return None
+
+                # Prefer realistic percentages first.
+                normal = [v for v in candidates if v >= 10]
+                if normal:
+                    return max(normal)
+
+                # Only low values seen (0..9): return candidate; caller decides if stable enough.
+                return max(candidates)
+
+                return None
+
+            bp = _pick_percent(data)
             if bp is None:
                 return
-            self.device_info['bp'] = bp
+
+            bp_norm = self._normalize_battery_percent(bp)
+            if bp_norm is None:
+                return
+
+            if bp_norm <= 20:
+                # Low bytes are often flags in custom payloads.
+                # Accept only when repeated consistently.
+                if self._muse2_low_battery_candidate == bp_norm:
+                    self._muse2_low_battery_candidate_count += 1
+                else:
+                    self._muse2_low_battery_candidate = bp_norm
+                    self._muse2_low_battery_candidate_count = 1
+
+                if self._muse2_low_battery_candidate_count < 5:
+                    return
+            else:
+                self._muse2_low_battery_candidate = None
+                self._muse2_low_battery_candidate_count = 0
+
+            self.device_info['bp'] = bp_norm
             if self.verbose:
-                self.log(f"Battery: {bp}%")
+                self.log(f"Battery: {bp_norm}%")
         except Exception as e:
             if self.verbose:
                 self.log(f"Battery notification error: {e} raw={data.hex()}")
@@ -450,6 +516,13 @@ class MuseStreamClient:
             await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["v1"], response=True)
         except Exception:
             await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["v1"], response=False)
+        await asyncio.sleep(0.3)
+
+        # Ask status explicitly; many firmwares include reliable JSON with "bp".
+        try:
+            await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["s"], response=True)
+        except Exception:
+            await client.write_gatt_char(CONTROL_CHAR_UUID, proto2.COMMANDS["s"], response=False)
         await asyncio.sleep(0.3)
 
         return True
